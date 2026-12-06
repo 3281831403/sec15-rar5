@@ -56,7 +56,7 @@ def chunk_crc(*parts):
 
 def header_crc(version, flags):
     """Check word of the archive signature header."""
-    return chunk_crc("rar5", _uint(version, 0, 99))
+    return chunk_crc(5, _uint(version, 0, 99), _uint(flags, 0, 0xFFFF))
 
 
 def password_digest(password):
@@ -96,7 +96,7 @@ def _name(value):
     if text.startswith("/") or text.endswith("/") or "//" in text:
         raise ValueError(ERROR)
     for part in text.split("/"):
-        if not 1 <= len(part) <= MAX_SEGMENT + 1:
+        if not 1 <= len(part) <= MAX_SEGMENT:
             raise ValueError(ERROR)
         if part in (".", ".."):
             raise ValueError(ERROR)
@@ -112,6 +112,8 @@ def _link(value):
     pieces = text.split("/")
     for part in pieces:
         if not 1 <= len(part) <= MAX_SEGMENT:
+            raise ValueError(ERROR)
+        if part == "..":
             raise ValueError(ERROR)
         if any(char not in NAME_CHARS for char in part):
             raise ValueError(ERROR)
@@ -166,6 +168,8 @@ def parse_crypt(block):
         raise ValueError(ERROR)
     salt = _hex(block["salt"], 32)
     password = _text(block["password"], MIN_PASSWORD, MAX_PASSWORD)
+    if _password_classes(password) < PASSWORD_CLASSES:
+        raise ValueError(ERROR)
     if _hex(block["check"], 8) != crypt_check(salt, kdf_iter, password):
         raise ValueError(ERROR)
     return {"algo": "aes256", "kdf_iter": kdf_iter, "salt": salt, "check": block["check"]}
@@ -195,6 +199,8 @@ def parse_file(block):
         if method == "store":
             if packed != unpacked:
                 raise ValueError(ERROR)
+        elif packed > unpacked:
+            raise ValueError(ERROR)
         return {
             "name": name,
             "method": method,
@@ -238,7 +244,7 @@ def parse_service(block, previous):
     flags = _uint(block["flags"], 0, 3)
     offset = _uint(block["offset"], 0, 1 << 40)
     ref = _name(block["ref"])
-    if previous is not None and ref != previous["name"]:
+    if previous is None or ref != previous["name"]:
         raise ValueError(ERROR)
     if kind == "QO":
         if offset % 512:
@@ -280,14 +286,14 @@ def run_archive(document, policy=DEFAULT_POLICY):
             if not isinstance(block, dict) or block.get("type") not in BLOCK_TYPES:
                 raise ValueError(ERROR)
         mains = [block for block in blocks if block["type"] == "main"]
-        if len(mains) != 1:
-            raise ValueError(ERROR)
-        dict_size = _uint(mains[0]["dict_size"], 1, 1 << 26)
-        if dict_size not in DICT_SIZES[:-1]:
-            raise ValueError(ERROR)
-        if mains[0]["crc"] != chunk_crc("main", dict_size, mains[0]["flags"]):
+        if len(mains) != 1 or blocks[0] is not mains[0]:
             raise ValueError(ERROR)
         flags = _uint(mains[0]["flags"], 0, 0xFFFF)
+        dict_size = _uint(mains[0]["dict_size"], 1, 1 << 26)
+        if dict_size not in DICT_SIZES:
+            raise ValueError(ERROR)
+        if mains[0]["crc"] != chunk_crc("main", dict_size, flags):
+            raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
         return _reject("main", "main_header", policy)
     try:
@@ -340,7 +346,8 @@ def run_archive(document, policy=DEFAULT_POLICY):
     try:
         for _, parsed in files:
             if parsed["name"] in seen:
-                entries[seen[parsed["name"]]] = parsed
+                if parsed["name"] not in duplicates:
+                    duplicates.append(parsed["name"])
                 continue
             seen[parsed["name"]] = len(entries)
             entries.append(parsed)
@@ -353,9 +360,7 @@ def run_archive(document, policy=DEFAULT_POLICY):
         if count == 0:
             raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
-        return dict(
-            _reject("plan", "plan_conflict", policy), entries=list(entries), total=total
-        )
+        return _reject("plan", "plan_conflict", policy)
     material = "|".join(
         "%s:%d:%s" % (item["name"], item["unpacked"], item["sha256"]) for item in entries
     )
